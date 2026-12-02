@@ -1,9 +1,9 @@
 # WebUI change documentation workflow
 
-Use this workflow whenever a vpsAdmin change can alter something a member sees
-in the WebUI: a label, menu or sidebar entry, form title, route, action,
-rendered value, layout, or screenshot. The workflow detects impact and prepares
-review material. It never rewrites or publishes production documentation by
+Assess every visible vpsAdmin WebUI change with this workflow. Also assess
+API/runtime changes that can affect KB claims or commands, captures, fixture
+preparation or managed-page tests. Complete only the stages needed by that
+impact. The workflow never rewrites or publishes production documentation by
 itself.
 
 ## Repositories and ownership
@@ -20,6 +20,40 @@ itself.
 The operator must invoke this workflow. There is intentionally no cross-repo
 GitHub workflow or automatic production publisher.
 
+## Assess relevance before changing contracts
+
+Before creating or modifying a contracts branch, inspect the affected consumers:
+
+- Documented labels, routes, semantic landmarks and navigation annotations,
+  including pages outside the managed-page registry.
+- Rendered values, layout and screenshots in either language.
+- Page claims, executable examples, and API/CLI/runtime behavior or dependencies
+  used by captures, fixture preparation or managed-page tests.
+- New behavior that needs a documented path, claim or capture. Missing existing
+  coverage does not establish that the change is irrelevant.
+
+If none is affected and no dependency qualification is intended, record a brief
+reason in the existing vpsAdmin session/change evidence and stop here. Leave
+this repository and its pin unchanged; a newer vpsAdmin SHA alone is not a reason
+for a companion contracts update. This applies to internal refactors and unrelated
+administrator presentation changes after assessing their actual consumers.
+
+If relevance is uncertain, inspect the bindings and consumers. The semantic
+checker supports `--vpsadmin-source` for diagnostics against an explicit source
+without changing committed pins; record the source revision used. A green result
+does not qualify screenshots, visual-only changes or page runtime behavior.
+Neither file paths nor a green vpsAdmin test suite establish absence of impact.
+
+A deliberate dependency refresh may update only pins and revision metadata when
+it qualifies a stated consumer or behavior, even if prose and images stay the
+same. Name that purpose and run the relevant existing checks, including affected
+runtime tests when qualifying runtime behavior.
+Updating metadata alone does not prove an existing capture or running system
+used the new source; never relabel old media as newly captured.
+
+For relevant work, use the stages below as applicable. Contract changes need not
+produce a wiki content edit or production release.
+
 ## 1. Develop the vpsAdmin change
 
 Keep a semantic documentation ID when the user intent is unchanged, even if its
@@ -34,13 +68,18 @@ couples all three facts.
 
 ## 2. Pin the feature revision
 
-In a dedicated `vpsfree-kb-contracts` feature branch, update the exact vpsAdmin
-revision in:
+When affected contract, page, capture or runtime work, or an intentional dependency
+qualification, needs the new vpsAdmin source, use a dedicated
+`vpsfree-kb-contracts` feature branch. Keep the exact revision synchronized in all
+five files:
 
 - `flake.nix` and `flake.lock`;
 - `captures.json` (`vpsadmin_commit`);
 - `contract/navigation.yml` (`vpsadmin_revision`);
 - `contract/pages.yml` (`revisions.vpsadmin`).
+
+Review relevant intervening changes from the previous pin and preserve
+vpsAdminOS/input compatibility.
 
 Update the flake input with:
 
@@ -52,6 +91,8 @@ Do not point the contract at a mutable branch name. Push the vpsAdmin commit
 first so Nix can fetch the exact revision.
 
 ## 3. Run and interpret the contract
+
+For the relevant contracts work or dependency qualification, run:
 
 ```sh
 nix develop -c bin/check
@@ -75,6 +116,8 @@ capture bindings and feature scope to select screenshots for regeneration even
 when the semantic contract remains green.
 
 ## 4. Regenerate affected screenshots
+
+Use this stage when the assessment or contract review identifies affected media.
 
 Every bitmap must remain reproducible from its scenario and checkpoint. Use the
 repository-owned development cluster and fixtures; never depend on another
@@ -152,6 +195,8 @@ check does not replace this result. Strict exported-output validation and visual
 review remain separate requirements.
 
 ## 5. Prepare KB candidates
+
+Use this stage when page content or navigation annotations need changes.
 
 From the vpsFree.cz coordination workspace, fetch every accessible production
 page into a new initiative directory:
@@ -259,6 +304,8 @@ The release generator copies the entries needed by changed managed pages to
 them.
 
 ## 6. Build and stage guarded releases
+
+Use this stage when publishing changed pages or media is part of the work.
 
 List every page write and deletion in one bilingual changes file. Each entry
 needs its own informative summary. Czech summaries are descriptive noun
@@ -373,12 +420,17 @@ pending, `bin/kb-stage release --yes` refuses to discard it; use
 
 ## Completion checklist
 
-- Exact vpsAdmin revision pinned and contract checks pass.
-- Semantic-ID decisions are explicit; fingerprints were reviewed, not merely
-  refreshed.
-- All reported pages and captures were reviewed.
-- Affected screenshots were regenerated in both languages where needed.
-- Complete production page identities and candidates validate.
-- Czech and English staging releases render and interlink correctly; every page
-  summary and revision-history link has been reviewed.
+- Relevance assessment recorded. With neither relevant impact nor intentional
+  dependency qualification, contracts and its pin remain unchanged.
+- For work requiring a new source, the exact revision is synchronized in all five
+  files and relevant contract checks pass; dependency-only refreshes state their
+  qualification purpose and verification.
+- For affected controls, semantic-ID decisions are explicit, fingerprints were
+  reviewed, and all reported bilingual pages and captures were reviewed.
+- Affected screenshots were regenerated in both languages where needed; capture
+  provenance and running-source verification remain intact.
+- Affected runtime behavior was qualified with the relevant runtime tests.
+- For page/publication work, complete production page identities and candidates
+  validate. Czech and English staging releases render and interlink correctly;
+  every page summary and revision-history link has been reviewed.
 - Production remains untouched until the user approves exact promotion.

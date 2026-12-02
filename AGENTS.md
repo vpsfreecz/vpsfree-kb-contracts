@@ -65,10 +65,12 @@ that history to migrate or recover. Record removal rationale in commit
 messages, DokuWiki revision summaries, or initiative notes instead of page
 prose.
 
-When a vpsAdmin feature changes anything visible in the WebUI, follow
-`docs/webui-change-workflow.md`. It is the canonical cross-repository procedure
-for pinning the feature revision, interpreting contract drift, regenerating
-screenshots, preparing KB candidates, staging, and approval-gated publication.
+Assess visible vpsAdmin WebUI changes and API/runtime changes that can affect KB
+claims, examples, captures, fixtures or page tests using the relevance criteria in
+`docs/webui-change-workflow.md`. Unrelated vpsAdmin changes require no contracts
+edit or pin update. That workflow owns dependency qualification, exact revisions,
+contract drift, captures, KB candidates, staging and approval-gated publication;
+follow the stages applicable to the assessed impact.
 
 Use stable, semantic screenshot IDs and filenames under
 `screenshots/<language>/<topic>/<view>.png`. DokuWiki IDs use
