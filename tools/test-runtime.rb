@@ -318,6 +318,240 @@ class RuntimeTest < Minitest::Test
   end
 end
 
+class NodeRefreshTest < Minitest::Test
+  def test_node_refresh_reports_early_steps_and_original_exit
+    scenarios = {
+      'zfs-pool' => [31, 180, 'zpool list -H tank', 181],
+      'zfs-datasets' => [32, 0, 'zfs create -p tank/example/vpsadmin', 1],
+      'directories' => [33, 0, 'mkdir -p /tank/example/vpsadmin/config/vps', 1],
+      'osctld-readiness' => [1, 180, 'socket /run/osctl/osctld.sock', 181],
+      'device-grants' => [1, 0, 'osctl --pool tank group devices add -p /default char 10 200 rwm /dev/net/tun', 1],
+      'sv-restart' => [34, 0, 'sv restart nodectld', 1]
+    }
+    scenarios.each do |step, (code, waits, last_call, count)|
+      with_refresh_transport(step:) do |engine, record, calls, log, streams|
+        error = assert_raises(KbRuntime::Error) { engine.refresh(record) }
+        assert_equal("SSH operation failed on node1 (node refresh: exit #{code}, step #{step})", error.message)
+        assert_equal(%w[root@192.0.2.10 root@192.0.2.11], calls)
+        commands = File.readlines(log, chomp: true)
+        assert_equal(last_call, commands.reject { |command| command == 'sleep 1' }.last)
+        assert_equal(count, commands.count(last_call))
+        assert_equal(waits, commands.count('sleep 1'))
+        assert_equal(["KB_NODE_REFRESH_FAILURE=#{step}\n"], streams.fetch(:stderr).lines.grep(/KB_NODE_REFRESH_FAILURE/))
+        refute_includes(error.message, 'private-canary')
+      end
+    end
+  end
+
+  def test_node_refresh_preserves_osctld_group_exhaustion
+    with_refresh_transport(step: 'osctld-group') do |engine, record, _calls, log, _streams|
+      error = assert_raises(KbRuntime::Error) { engine.refresh(record) }
+      assert_equal('SSH operation failed on node1 (node refresh: exit 35, step osctld-readiness)', error.message)
+      commands = File.readlines(log, chomp: true)
+      assert_equal(181, commands.count('osctl --pool tank group show /default'))
+      assert_equal(180, commands.count('sleep 1'))
+      refute(commands.any? { |command| command.include?('group devices add') })
+    end
+  end
+
+  def test_node_refresh_exhaustion_preserves_short_circuit_order_and_last_predicate
+    {
+      'sv-check' => ['sv check nodectld'],
+      'control-socket' => ['sv check nodectld', 'socket /run/nodectl/nodectld.sock'],
+      'nodectl-status' => ['sv check nodectld', 'socket /run/nodectl/nodectld.sock', 'nodectl status']
+    }.each do |step, poll|
+      with_refresh_transport(step:) do |engine, record, _calls, log, streams|
+        error = assert_raises(KbRuntime::Error) { engine.refresh(record) }
+        assert_equal("SSH operation failed on node1 (node refresh: exit 1, step #{step})", error.message)
+        commands = File.readlines(log, chomp: true)
+        assert_equal((poll + ['sleep 1']) * 90, commands.drop(commands.index('sv restart nodectld') + 1))
+        assert_equal(["KB_NODE_REFRESH_FAILURE=#{step}\n"], streams.fetch(:stderr).lines.grep(/KB_NODE_REFRESH_FAILURE/))
+      end
+    end
+  end
+
+  def test_node_refresh_eventually_succeeds_without_emitting_a_marker
+    with_refresh_transport(step: 'eventual') do |engine, record, calls, log, streams|
+      assert_silent { engine.refresh(record) }
+      assert_equal('', streams.fetch(:stdout))
+      assert_equal('', streams.fetch(:stderr))
+      assert_equal(%w[root@192.0.2.10 root@192.0.2.11], calls)
+      commands = File.readlines(log, chomp: true)
+      expected_setup = [
+        'zpool list -H tank', 'zpool list -H tank',
+        *%w[vpsadmin vpsadmin/config vpsadmin/download vpsadmin/mount].flat_map do |name|
+          ["zfs list -H tank/example/#{name}", "zfs create -p tank/example/#{name}"]
+        end,
+        'mkdir -p /tank/example/vpsadmin/config/vps', 'mkdir -p /tank/hook/ct',
+        'socket /run/osctl/osctld.sock', 'osctl pool list -H -o name',
+        'osctl --pool tank group show /default', 'socket /run/osctl/osctld.sock', 'osctl --pool tank group show /default',
+        'osctl --pool tank group devices add -p /default char 10 200 rwm /dev/net/tun',
+        'osctl --pool tank group devices add -p /default char 10 229 rwm /dev/fuse',
+        'osctl --pool tank group devices add -p /default char 108 0 rwm /dev/ppp',
+        'osctl --pool tank group devices add -p /default char 10 232 rwm /dev/kvm',
+        'sv restart nodectld'
+      ]
+      expected_poll = ['sv check nodectld', 'sleep 1', 'sv check nodectld', 'socket /run/nodectl/nodectld.sock', 'sleep 1',
+        'sv check nodectld', 'socket /run/nodectl/nodectld.sock', 'nodectl status']
+      assert_equal(expected_setup + expected_poll, commands)
+    end
+  end
+
+  def test_node_refresh_keeps_the_existing_nodectl_pipeline_result
+    with_refresh_transport(step: 'pipeline') do |engine, record, _calls, log, streams|
+      assert_silent { engine.refresh(record) }
+      assert_equal('', streams.fetch(:stderr))
+      assert_equal(['sv check nodectld', 'socket /run/nodectl/nodectld.sock', 'nodectl status'], File.readlines(log, chomp: true).last(3))
+      refute_includes(File.readlines(log, chomp: true), 'sleep 1')
+    end
+  end
+
+  def test_node_refresh_reports_only_allowlisted_unambiguous_failure_markers
+    {
+      '' => 'unknown',
+      "prefix KB_NODE_REFRESH_FAILURE=device-grants\n" => 'unknown',
+      "KB_NODE_REFRESH_FAILURE=device-grants extra\n" => 'unknown',
+      "KB_NODE_REFRESH_FAILURE=foreign-stage\n" => 'unknown',
+      'KB_NODE_REFRESH_FAILURE=device-grants' => 'unknown',
+      "KB_NODE_REFRESH_FAILURE=device-grants\nKB_NODE_REFRESH_FAILURE=sv-check\n" => 'unknown',
+      "KB_NODE_REFRESH_FAILURE=device-grants\nKB_NODE_REFRESH_FAILURE=device-grants\n" => 'unknown',
+      "KB_NODE_REFRESH_FAILURE=device-grants\nKB_NODE_REFRESH_FAILURE=bad\n" => 'unknown',
+      "KB_NODE_REFRESH_FAILURE=device-grants\n" => 'device-grants'
+    }.each do |marker, step|
+      with_refresh_transport(step: 'transport', marker:) do |engine, record, _calls, _log, _streams|
+        error = assert_raises(KbRuntime::Error) { engine.refresh(record) }
+        assert_equal("SSH operation failed on node1 (node refresh: exit 255, step #{step})", error.message)
+      end
+    end
+  end
+
+  def test_node_refresh_reports_signal_and_keeps_other_ssh_failures_generic
+    with_refresh_transport(step: 'signal') do |engine, record, calls, _log, _streams|
+      error = assert_raises(KbRuntime::Error) { engine.refresh(record) }
+      assert_equal("SSH operation failed on node1 (node refresh: signal #{Signal.list.fetch('TERM')}, step unknown)", error.message)
+      assert_equal(%w[root@192.0.2.10 root@192.0.2.11], calls)
+    end
+    with_refresh_transport(step: 'seed-failure', marker: "KB_NODE_REFRESH_FAILURE=sv-check\n") do |engine, record, calls, _log, _streams|
+      assert_equal('SSH operation failed on services', assert_raises(KbRuntime::Error) { engine.refresh(record) }.message)
+      assert_equal(['root@192.0.2.10'], calls)
+      assert_equal('SSH operation failed on node1',
+        assert_raises(KbRuntime::Error) { engine.ssh(record, 'node1', 'cat', '/etc/vpsfree-kb-capture.json') }.message)
+    end
+  end
+
+  private
+
+  def with_refresh_transport(step:, marker: '')
+    Dir.mktmpdir('kb-node-refresh-') do |directory|
+      config_path = File.join(directory, 'input.json')
+      File.write(config_path, JSON.generate('seed' => { 'pools' => { 'filesystem' => 'tank/example' } },
+        'nodes' => { 'node1' => { 'role' => 'node' } }), perm: 0o600)
+      state = KbRuntime::State.new(directory, 'refresh')
+      engine = KbRuntime::Engine.new(state: state, software: nil, controller: [])
+      record = { 'input_path' => config_path, 'endpoints' => {
+        'services' => { 'host' => '192.0.2.10', 'port' => 22022 },
+        'node1' => { 'host' => '192.0.2.11', 'port' => 22023 }
+      } }
+      log = File.join(directory, 'commands.log')
+      functions = File.join(directory, 'functions.sh')
+      File.write(functions, fixture_commands, perm: 0o600)
+      streams = {}
+      calls = []
+      native = Open3.method(:capture3)
+      transfer = lambda do |_environment, *argv, stdin_data:|
+        assert_equal('ssh', argv.first)
+        calls << argv[-2]
+        case step
+        when 'seed-failure'
+          _, _, status = native.call(RbConfig.ruby, '-e', 'exit 9')
+          ['private-canary-out', "private-canary-err\n#{marker}", status]
+        else
+          assert_equal('sh -s -- tank/example', argv.last)
+          if argv[-2] == 'root@192.0.2.10'
+            refute_includes(stdin_data, 'KB_NODE_REFRESH_FAILURE=')
+            native.call(RbConfig.ruby, '-e', 'exit 0')
+          elsif step == 'signal'
+            native.call(RbConfig.ruby, '-e', 'Process.kill("TERM", Process.pid)')
+          elsif step == 'transport'
+            _, _, status = native.call(RbConfig.ruby, '-e', 'exit 255')
+            output = "private-canary-out\nKB_NODE_REFRESH_FAILURE=zfs-pool\n"
+            [output, "private-canary-err\xFF\n#{marker}".b, status]
+          else
+            output, error, status = native.call({ 'BASH_ENV' => functions, 'KB_TEST_LOG' => log, 'KB_TEST_STEP' => step,
+              'TMPDIR' => directory }, 'bash', '-s', '--', 'tank/example', stdin_data: stdin_data, chdir: directory)
+            streams.merge!(stdout: output, stderr: error)
+            [output, error, status]
+          end
+        end
+      end
+      Open3.stub(:capture3, transfer) { yield engine, record, calls, log, streams }
+    end
+  end
+
+  def fixture_commands
+    <<~'SH'
+      log() { printf '%s\n' "$*" >>"$KB_TEST_LOG"; }
+      poll_count=0
+      zpool() {
+        log zpool "$@"
+        if [[ "$KB_TEST_STEP" == zfs-pool ]]; then return 31; fi
+      }
+      zfs() {
+        log zfs "$@"
+        if [[ "$1" == list ]]; then return 1; fi
+        if [[ "$KB_TEST_STEP" == zfs-datasets ]]; then return 32; fi
+      }
+      mkdir() {
+        log mkdir "$@"
+        if [[ "$KB_TEST_STEP" == directories ]]; then return 33; fi
+      }
+      test() {
+        [[ "$1" == -S ]] || { builtin test "$@"; return; }
+        log socket "$2"
+        if [[ "$2" == /run/osctl/osctld.sock ]]; then
+          [[ "$KB_TEST_STEP" != osctld-readiness ]]
+        else
+          [[ "$KB_TEST_STEP" != control-socket ]] &&
+            [[ "$KB_TEST_STEP" != eventual || "$poll_count" -ge 3 ]]
+        fi
+      }
+      osctl() {
+        log osctl "$@"
+        if [[ "$1" == pool ]]; then
+          printf 'tank\n'
+        elif [[ "$4" == show && "$KB_TEST_STEP" == osctld-group ]]; then
+          return 35
+        elif [[ "$4" == devices ]]; then
+          if [[ "$KB_TEST_STEP" == device-grants ]]; then
+            printf 'private-canary-device-error\n' >&2
+          else
+            printf 'device already exists\n' >&2
+          fi
+          return 1
+        fi
+      }
+      sv() {
+        log sv "$@"
+        if [[ "$1" == restart && "$KB_TEST_STEP" == sv-restart ]]; then return 34; fi
+        if [[ "$1" == check ]]; then
+          poll_count=$((poll_count + 1))
+          [[ "$KB_TEST_STEP" != sv-check ]] && [[ "$KB_TEST_STEP" != eventual || "$poll_count" -gt 1 ]]
+        fi
+      }
+      nodectl() {
+        log nodectl "$@"
+        if [[ "$KB_TEST_STEP" == nodectl-status ]]; then
+          printf 'State: stopped\n'
+        else
+          printf 'State: running\n'
+          if [[ "$KB_TEST_STEP" == pipeline ]]; then return 36; fi
+        fi
+      }
+      sleep() { log sleep "$@"; }
+    SH
+  end
+end
+
 class ProcessDiscoveryTest < Minitest::Test
   def test_workers_at_each_level_discover_exact_child_identities_without_threads_or_siblings
     child_program = <<~RUBY

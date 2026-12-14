@@ -13,6 +13,10 @@ require_relative 'kb_disks'
 
 module KbRuntime
   class Engine
+    NODE_REFRESH_FAILURE_PREFIX = 'KB_NODE_REFRESH_FAILURE='
+    NODE_REFRESH_STEPS = %w[zfs-pool zfs-datasets directories osctld-readiness device-grants
+                            sv-restart sv-check control-socket nodectl-status].freeze
+
     attr_reader :state, :software, :resources, :controller
 
     def initialize(state:, software:, controller:, resources: Resources.new(state))
@@ -609,8 +613,11 @@ module KbRuntime
               '-o', 'BatchMode=yes', '-o', 'IdentitiesOnly=yes', '-o', 'StrictHostKeyChecking=yes', '-o', "UserKnownHostsFile=#{File.join(credentials, 'known_hosts')}",
               '-o', 'GlobalKnownHostsFile=/dev/null', '-o', 'ConnectTimeout=5', "root@#{endpoint.fetch('host')}", Shellwords.join(command)]
       environment = ENV.keys.grep(/\A(?:VPSADMIN_(?:DEVCLUSTER|KB)_|NIX_|SSH_)/).to_h { |name| [name, nil] }
-      out, _err, result = Open3.capture3(environment, *argv, stdin_data: input || '')
-      raise Error, "SSH operation failed on #{machine}" unless result.success?
+      out, err, result = Open3.capture3(environment, *argv, stdin_data: input || '')
+      unless result.success?
+        details = yield(result, err) if block_given?
+        raise Error, "SSH operation failed on #{machine}#{details}"
+      end
       out
     end
 
@@ -816,6 +823,18 @@ module KbRuntime
       values
     end
 
+    def node_refresh_failure(result, stderr)
+      markers = stderr.b.lines.grep(/KB_NODE_REFRESH_FAILURE/)
+      if markers.size == 1
+        match = /\AKB_NODE_REFRESH_FAILURE=([a-z-]+)\n\z/.match(markers.first)
+        step = match[1] if match
+      end
+      step = 'unknown' unless NODE_REFRESH_STEPS.include?(step)
+      outcome = result.signaled? ? "signal #{result.termsig}" : "exit #{result.exitstatus}"
+      " (node refresh: #{outcome}, step #{step})"
+    end
+    private :node_refresh_failure
+
     def refresh(record = launch)
       config = state.read(record.fetch('input_path'))
       pool = config.fetch('seed').fetch('pools').fetch('filesystem')
@@ -836,6 +855,8 @@ module KbRuntime
         next unless config.dig('nodes', machine, 'role') == 'node'
         script = <<~SH
           set -eu
+          step=zfs-pool
+          trap 'status=$?; if [ "$status" -ne 0 ]; then printf "%s\\n" "#{NODE_REFRESH_FAILURE_PREFIX}$step" >&2 || :; fi; exit "$status"' EXIT
           pool_fs="$1"
           pool_name="${pool_fs%%/*}"
           for _ in $(seq 1 180); do
@@ -843,13 +864,16 @@ module KbRuntime
             sleep 1
           done
           zpool list -H "$pool_name" >/dev/null
+          step=zfs-datasets
           for ds in "$pool_fs/vpsadmin" "$pool_fs/vpsadmin/config" "$pool_fs/vpsadmin/download" "$pool_fs/vpsadmin/mount"; do
             zfs list -H "$ds" >/dev/null 2>&1 || zfs create -p "$ds"
           done
+          step=directories
           mkdir -p "/$pool_fs/vpsadmin/config/vps"
           pool_parent="$(dirname "$pool_fs")"
           [ "$pool_parent" != '.' ] || pool_parent="$pool_fs"
           mkdir -p "/$pool_parent/hook/ct"
+          step=osctld-readiness
           for _ in $(seq 1 180); do
             if test -S /run/osctl/osctld.sock && osctl pool list -H -o name 2>/dev/null | grep -Fx "$pool_name" >/dev/null && osctl --pool "$pool_name" group show /default >/dev/null 2>&1; then break; fi
             sleep 1
@@ -863,19 +887,27 @@ module KbRuntime
             fi
             rm -f "$error"
           }
+          step=device-grants
           add_device char 10 200 rwm /dev/net/tun
           add_device char 10 229 rwm /dev/fuse
           add_device char 108 0 rwm /dev/ppp
           add_device char 10 232 rwm /dev/kvm
+          step=sv-restart
           sv restart nodectld >/dev/null
+          step=sv-check
           for _ in $(seq 1 90); do
-            if sv check nodectld >/dev/null 2>&1 && test -S /run/nodectl/nodectld.sock && nodectl status 2>/dev/null | grep -q 'State: running'; then exit 0; fi
+            step=sv-check
+            if sv check nodectld >/dev/null 2>&1 &&
+                { step=control-socket; test -S /run/nodectl/nodectld.sock; } &&
+                { step=nodectl-status; nodectl status 2>/dev/null | grep -q 'State: running'; }; then exit 0; fi
             sleep 1
           done
           echo 'capture node service was not ready' >&2
           exit 1
         SH
-        ssh(record, machine, 'sh', '-s', '--', pool, input: script)
+        ssh(record, machine, 'sh', '-s', '--', pool, input: script) do |result, stderr|
+          node_refresh_failure(result, stderr)
+        end
       end
     end
 

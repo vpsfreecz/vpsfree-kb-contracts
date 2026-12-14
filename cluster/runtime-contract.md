@@ -98,6 +98,10 @@ predicate. Capture checks it again after guest attestation and throughout its
 lease. Process liveness alone does not establish readiness. Shutdown withdraws
 the marker even when requested directly through the runner's signal path.
 
+A node refresh failure reports the SSH exit code or signal and a fixed step
+name when the script identifies one. The verifier retains this information in
+private launcher stderr.
+
 Failed discovery attempts identify the machine, endpoint and private native
 diagnostic path. An exhausted budget may refuse before a scan starts. Bounded
 command output and status stay under the owned run, outside artifact exports. A failed verification leaves the run non-ready with its claims
