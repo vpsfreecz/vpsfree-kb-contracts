@@ -55,6 +55,7 @@ class RuntimeVerifyTest < Minitest::Test
         [name, { 'ram_bytes' => 2 * KbVerify::GIB, 'shm_bytes' => KbVerify::GIB, 'assessment' => 'Synthetic assessed margin.' }]
       end,
       'filesystems' => [{ 'device' => 10, 'reserve_bytes' => 16 * KbVerify::GIB, 'retained_growth_bytes' => 3 * KbVerify::GIB,
+        'retained_growth_assessment' => 'An agreed concurrent test reserves 3 GiB on device 10 during this campaign.',
         'build_headroom_bytes' => 4 * KbVerify::GIB, 'observed_available_bytes' => 200 * KbVerify::GIB,
         'construction_overlap_bytes' => KbVerify::GIB, 'construction_overlap_assessment' => 'Synthetic measured staging/import overlap.' }],
       'capture_assessment' => { 'assessment' => 'Synthetic template/quota assessment.', 'minimum_free_inodes' => 1000,
@@ -81,6 +82,16 @@ class RuntimeVerifyTest < Minitest::Test
       stat = File.lstat(path)
       { 'path' => path, 'device' => 10, 'inode' => stat.ino, 'allocated_bytes' => stat.blocks * 512, 'apparent_bytes' => stat.size }
     end
+  end
+
+  def fake_retained_image(campaign, allocated: KbVerify::GIB)
+    path = '/nix/store/synthetic-one-service-image'
+    entry = { 'path' => path, 'device' => 10, 'inode' => 41, 'allocated_bytes' => allocated,
+              'apparent_bytes' => 8 * KbVerify::GIB }
+    campaign.define_singleton_method(:image_paths) { [path] }
+    campaign.define_singleton_method(:service_image_allocation) { |_path| entry.dup }
+    campaign.write('continuity.json', { 'identities' => { 'images' => [campaign.image_identity(entry)] } }, immutable: true)
+    entry
   end
 
   def test_single_profile_accounts_domains_and_dedicated_protocol_ports
@@ -358,7 +369,7 @@ class RuntimeVerifyTest < Minitest::Test
       sentinel = { 'services' => 'root-digest', 'node1' => 'data-digest' }
       campaign.define_singleton_method(:descriptor) { descriptor_queue.shift || raise('unexpected extra descriptor') }
       campaign.define_singleton_method(:capacity) { |operation| calls << ['capacity', operation] }
-      campaign.define_singleton_method(:resources) { |value, **| calls << ['resources', value['run_id']] }
+      campaign.define_singleton_method(:resources) { |value, operation: 'start'| calls << ['resources', value['run_id'], operation] }
       campaign.define_singleton_method(:read_smoke) { |path| calls << ['read-smoke', path] }
       campaign.define_singleton_method(:identities) { identity }
       campaign.define_singleton_method(:sentinels) { sentinel }
@@ -389,6 +400,8 @@ class RuntimeVerifyTest < Minitest::Test
       assert_equal(%w[start ssh ssh stop status resume], commands.map { |argv| argv[3] })
       assert(commands.all? { |argv| argv[0] == File.join(campaign.selection['runtime'], 'bin/vpsfree-kb-devcluster') && argv[2] == campaign.file('state') })
       assert_equal(%w[start resume], calls.select { |argv| argv.first == 'capacity' }.map { |argv| argv[1] })
+      assert_equal([['resources', first['run_id'], 'start'], ['resources', resumed['run_id'], 'resume']],
+        calls.select { |argv| argv.first == 'resources' })
       %w[start stop resume].each do |action|
         assert_equal(['--timeout', '900'], commands.find { |argv| argv[3] == action }[5, 2])
       end
@@ -474,6 +487,7 @@ class RuntimeVerifyTest < Minitest::Test
       image = File.join(directory, 'image.img')
       File.open(image, 'w', 0o600) { |stream| stream.truncate(8 * KbVerify::GIB) }
       campaign.define_singleton_method(:image_paths) { [image, image] }
+      campaign.define_singleton_method(:service_image_allocation) { |path| allocation(path) }
       before = campaign.identities
       assert_equal(Digest::SHA256.file(accounts).hexdigest, before['accounts_sha256'])
       assert_equal(KbVerify::CREDENTIALS.sort, before['credentials'].keys.sort)
@@ -636,7 +650,8 @@ class RuntimeVerifyTest < Minitest::Test
     with_campaign do |campaign|
       campaign.initialize_campaign
       resource_transport(campaign)
-      campaign.resources(descriptor(campaign), capture: true)
+      image = fake_retained_image(campaign)
+      campaign.resources(descriptor(campaign), operation: 'capture')
       receipt = campaign.read(Dir.glob(campaign.file('receipts/resources-*.json')).fetch(0).delete_prefix("#{campaign.root}/"))
       assert_equal(KbVerify::KIND, receipt['kind'])
       assert(receipt['capture_admitted'])
@@ -646,6 +661,8 @@ class RuntimeVerifyTest < Minitest::Test
         refute_includes(pressure, 'available_memory_bytes=')
       end
       assert_equal(16 * KbVerify::GIB, receipt.dig('output_allocations', 'disk_bytes'))
+      assert_equal(0, receipt.dig('output_allocations', 'image_bytes'))
+      assert_equal([image], receipt.dig('output_allocations', 'realized_images'))
       assert_equal(0o600, File.stat(Dir.glob(campaign.file('receipts/resources-*.json')).fetch(0)).mode & 0o777)
     end
   end
@@ -657,13 +674,13 @@ class RuntimeVerifyTest < Minitest::Test
       assert_raises(KbVerify::Error) { campaign.resources(descriptor(campaign)) }
       assert_empty(Dir.glob(campaign.file('receipts/resources-*.json')))
       resource_transport(campaign, tank_bytes: 5 * KbVerify::GIB - 1)
-      assert_raises(KbVerify::Error) { campaign.resources(descriptor(campaign), capture: true) }
+      assert_raises(KbVerify::Error) { campaign.resources(descriptor(campaign), operation: 'capture') }
       %w[minimum_free_inodes services_memory_bytes node_memory_bytes].each do |key|
         resource_transport(campaign)
         value = assessment(campaign)
         value['capture_assessment'][key] = key == 'minimum_free_inodes' ? 1201 : 512 * 1024**2 + 1
         write_assessment(campaign, value)
-        assert_raises(KbVerify::Error) { campaign.resources(descriptor(campaign), capture: true) }
+        assert_raises(KbVerify::Error) { campaign.resources(descriptor(campaign), operation: 'capture') }
       end
       assert_empty(Dir.glob(campaign.file('receipts/resources-*.json')))
     end
@@ -745,6 +762,40 @@ class RuntimeVerifyTest < Minitest::Test
     end
   end
 
+  def test_positive_retained_growth_requires_assessment_before_creation_and_on_reread
+    with_campaign do |campaign|
+      [nil, " 	", 3].each do |basis|
+        value = assessment(campaign)
+        budget = value.fetch('filesystems').first
+        budget.delete('retained_growth_assessment')
+        budget['retained_growth_assessment'] = basis unless basis.nil?
+        write_assessment(campaign, value)
+        error = assert_raises(KbVerify::Error) { campaign.initialize_campaign }
+        assert_includes(error.message, 'explicit concurrent storage commitment assessment')
+        refute_path_exists(campaign.root)
+      end
+
+      value = assessment(campaign)
+      budget = value.fetch('filesystems').first
+      budget['retained_growth_bytes'] = 0
+      budget.delete('retained_growth_assessment')
+      write_assessment(campaign, value)
+      campaign.initialize_campaign
+      fake_measurements(campaign, available: 45 * KbVerify::GIB - 1)
+      assert_raises(KbVerify::Error) { campaign.capacity('start') }
+      fake_measurements(campaign, available: 45 * KbVerify::GIB)
+      campaign.capacity('start')
+
+      unrelated = File.join(File.dirname(campaign.root), 'unrelated.img')
+      File.open(unrelated, 'w', 0o600) { |stream| stream.truncate(200 * KbVerify::GIB) }
+      campaign.capacity('start')
+      budget['retained_growth_bytes'] = 3 * KbVerify::GIB
+      write_assessment(campaign, value)
+      error = assert_raises(KbVerify::Error) { campaign.capacity('start') }
+      assert_includes(error.message, 'explicit concurrent storage commitment assessment')
+    end
+  end
+
   def test_actual_filesystem_binding_fresh_space_retained_growth_and_unknown_scratch_cannot_be_waived
     with_campaign do |campaign|
       campaign.initialize_campaign
@@ -759,6 +810,15 @@ class RuntimeVerifyTest < Minitest::Test
       assert_raises(KbVerify::Error) { campaign.capacity('start') }
       fake_measurements(campaign, available: 48 * KbVerify::GIB)
       campaign.capacity('start')
+      fake_retained_image(campaign)
+      %w[resume capture].each do |operation|
+        # The retained image and construction costs add no demand here.
+        fake_measurements(campaign, available: 35 * KbVerify::GIB - 1)
+        assert_raises(KbVerify::Error) { campaign.capacity(operation) }
+        fake_measurements(campaign, available: 35 * KbVerify::GIB)
+        campaign.capacity(operation)
+      end
+
       value = assessment(campaign)
       value['build_plan']['scratch_bound'] = 8 * KbVerify::GIB
       write_assessment(campaign, value)
@@ -812,6 +872,7 @@ class RuntimeVerifyTest < Minitest::Test
       assert_equal(6 * KbVerify::GIB, admitted.dig('memory_requirements', 'ram_bytes'))
       assert_equal(5 * KbVerify::GIB, admitted.dig('memory_requirements', 'shm_bytes'))
 
+      fake_retained_image(campaign)
       # Fresh availability already excludes the 4 GiB of admitted running guests.
       available.transform_values! { |bytes| bytes - 4 * KbVerify::GIB }
       previous = Dir.glob(campaign.file('receipts/capacity-*.json'))
@@ -828,7 +889,7 @@ class RuntimeVerifyTest < Minitest::Test
       assert_equal(assessment(campaign)['roles'], receipt.dig('assessment', 'roles'))
       assert_equal(Digest::SHA256.file(File.join(File.dirname(campaign.root), 'capacity.json')).hexdigest, receipt['receipt_sha256'])
       assert_equal(1, receipt['filesystems'].size)
-      assert_equal(24 * KbVerify::GIB, receipt['filesystems'][0]['remaining_growth_bytes'])
+      assert_equal(16 * KbVerify::GIB, receipt['filesystems'][0]['remaining_growth_bytes'])
       assert_equal(16 * KbVerify::GIB, receipt['filesystems'][0]['reserve_bytes'])
       assert_equal(3 * KbVerify::GIB, receipt['filesystems'][0]['retained_growth_bytes'])
       assert_equal('unknown', receipt['scratch_bound'])
@@ -884,6 +945,7 @@ class RuntimeVerifyTest < Minitest::Test
       end
       admitted = []
       %w[start resume].each do |operation|
+        fake_retained_image(campaign) if operation == 'resume'
         before = Dir.glob(campaign.file('receipts/capacity-*.json'))
         campaign.capacity(operation)
         path = (Dir.glob(campaign.file('receipts/capacity-*.json')) - before).fetch(0)
@@ -901,9 +963,11 @@ class RuntimeVerifyTest < Minitest::Test
         assert_equal(Digest::SHA256.file(File.join(File.dirname(campaign.root), 'capacity.json')).hexdigest, receipt.fetch('receipt_sha256'))
         admitted << receipt
       end
-      growth = ->(receipt) { receipt.fetch('filesystems').map { |entry| [entry.fetch('device'), entry.fetch('remaining_growth_bytes')] } }
-      assert_equal(growth.call(admitted[0]), growth.call(admitted[1]), 'resume adds no second image charge')
-      assert_equal(admitted[0].dig('remaining_growth', 'image_bytes'), admitted[1].dig('remaining_growth', 'image_bytes'))
+      assert_equal(8 * KbVerify::GIB, admitted[0].dig('remaining_growth', 'image_bytes'))
+      assert_equal(0, admitted[1].dig('remaining_growth', 'image_bytes'))
+      assert_equal(4 * KbVerify::GIB, admitted[0].dig('filesystems', 0, 'applied_build_headroom_bytes'))
+      assert_equal(0, admitted[1].dig('filesystems', 0, 'applied_build_headroom_bytes'))
+      assert_equal(4 * KbVerify::GIB, admitted[1].dig('filesystems', 0, 'assessed_build_headroom_bytes'))
       assert_equal(KbVerify::GIB, admitted[0].fetch('filesystems').fetch(0).fetch('construction_overlap_bytes'))
       assert_equal(0, admitted[1].fetch('filesystems').fetch(0).fetch('construction_overlap_bytes'))
       # Current availability already excludes the 8 GiB admitted to the live pair.
@@ -918,6 +982,7 @@ class RuntimeVerifyTest < Minitest::Test
       assert_equal(2 * KbVerify::GIB, captured.dig('memory_requirements', 'ram_bytes'))
       assert_equal(KbVerify::GIB, captured.dig('memory_requirements', 'shm_bytes'))
       assert_equal(24 * KbVerify::GIB, captured.fetch('intrinsic_output_envelope_bytes'))
+      assert_equal(0, captured.dig('filesystems', 0, 'applied_build_headroom_bytes'))
       paths = Dir.glob(campaign.file('receipts/capacity-*.json')).sort
       %w[start resume].each { |operation| assert_raises(KbVerify::Error) { campaign.capacity(operation) } }
       %w[ram_available shm_available].each do |resource|
@@ -951,16 +1016,23 @@ class RuntimeVerifyTest < Minitest::Test
       aliased = campaign.remaining_growth
       assert_equal(1, aliased['retained_disks'].size)
       assert_equal(before['disk_bytes'], aliased['disk_bytes'], 'same allocated inode must be deducted once')
-      image = '/nix/store/synthetic-one-service-image'
-      campaign.define_singleton_method(:image_paths) { [image, image] }
-      allocation = campaign.method(:allocation)
-      campaign.define_singleton_method(:allocation) do |path|
-        path == image ? { 'path' => path, 'device' => 20, 'inode' => 41, 'allocated_bytes' => 8 * KbVerify::GIB, 'apparent_bytes' => 8 * KbVerify::GIB } : allocation.call(path)
+      image = fake_retained_image(campaign)
+      assert_equal(7 * KbVerify::GIB, campaign.remaining_growth('start').fetch('image_bytes'))
+      %w[resume capture].each do |operation|
+        after = campaign.remaining_growth(operation)
+        assert_equal(0, after['image_bytes'])
+        assert_equal([image], after['realized_images'])
+        assert_equal(aliased['disk_bytes'], after['disk_bytes'])
       end
-      after = campaign.remaining_growth
-      assert_equal(0, after['image_bytes'])
-      assert_equal(1, after['realized_images'].size)
-      assert_equal(aliased['disk_bytes'], after['disk_bytes'])
+      image['inode'] += 1
+      assert_raises(KbVerify::Error) { campaign.remaining_growth('resume') }
+      image['inode'] -= 1
+      image['apparent_bytes'] -= 1
+      assert_raises(KbVerify::Error) { campaign.remaining_growth('capture') }
+      campaign.define_singleton_method(:image_paths) { [] }
+      assert_raises(KbVerify::Error) { campaign.remaining_growth('resume') }
+      campaign.define_singleton_method(:image_paths) { %w[/nix/store/first-image /nix/store/second-image] }
+      assert_raises(KbVerify::Error) { campaign.remaining_growth('resume') }
     end
   end
 

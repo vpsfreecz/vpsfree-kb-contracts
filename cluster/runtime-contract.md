@@ -467,15 +467,32 @@ fresh availability check requires only the additional runtime/browser margins,
 already reduced those available figures. Require working KVM; no emulation or
 nested VM is part of this qualification.
 
-The intrinsic eventual new disk output is one 8 GiB image, one 8 GiB writable
-root and one 8 GiB sparse tank. The receipt reports this 24 GiB extent separately
-from missing closures, construction staging/import overlap, assessed build
-headroom and retained-host reserves. Deduct actual allocated blocks once per
-file/inode/filesystem and retain sparse future growth. Resume creates no second
-image. Previously allocated files already reduce measured free space; their
-unallocated possible growth remains a separate protected host obligation.
-Keep at least the existing 16 GiB base reserve plus assessed retained growth.
-There is no universal free-disk floor for this test.
+Initial start budgets one 8 GiB immutable service image, one 8 GiB writable
+root and one 8 GiB sparse tank. The receipt reports that 24 GiB envelope
+separately from missing closures, construction overlap, build headroom and
+host reserves. On resume and capture the rooted 8 GiB image must match the
+campaign's recorded image identity. Its holes need no future allocation.
+Keep the remaining growth of the two owned writable disks, deducting their
+allocated blocks once per device and inode. Keep a positive build headroom
+assessment for separate uncertain scratch in the input receipt. Assess
+staging overlap per device as the excess of simultaneously staged data and
+output over the output space already budgeted on that device. The verifier
+applies both construction costs only on start.
+
+Use fresh available bytes once per bound filesystem. Keep at least 16 GiB base
+reserve on the campaign filesystem. For each filesystem, set
+`retained_growth_bytes` to the remaining bytes of actual concurrent storage
+commitments. For a positive amount, record a nonblank
+`retained_growth_assessment` on that same filesystem budget. Identify each
+reservation or active writer, its owner, workload, host and device, applicable
+window, current evidence reference, and the basis and amount of its remaining
+writes. Count each commitment once and recheck with its owner before work.
+Resolve known conflicts with unquantified demand or schedule them separately.
+Use zero when there is no evidenced commitment. Existing allocations already
+reduce measured availability. Apparent lengths of unrelated sparse files and
+network claims do not establish future storage demand. The receipt records the
+operator's evidence for review. Keep earlier campaigns on their exact packages
+and input receipts.
 
 The required capacity receipt binds source/package identities, the configuration
 digest, campaign root and actual state/store/builder filesystems. Record realized

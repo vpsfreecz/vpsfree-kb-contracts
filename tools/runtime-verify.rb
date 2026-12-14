@@ -349,6 +349,19 @@ module KbVerify
       memory_requirements(value, 'start')
       %w[allocated_bytes apparent_bytes].each { |name| nonnegative_bytes(value.fetch('owned_output').fetch(name)) }
       %w[realized_paths missing_paths filesystems].each { |name| raise Error, "capacity receipt lacks #{name}" unless value[name].is_a?(Array) }
+      value.fetch('filesystems').each do |budget|
+        retained = nonnegative_bytes(budget.fetch('retained_growth_bytes'))
+        assessment = budget['retained_growth_assessment']
+        if retained.positive? && !(assessment.is_a?(String) && !assessment.strip.empty?)
+          raise Error, 'positive retained growth requires an explicit concurrent storage commitment assessment'
+        end
+        positive_bytes(budget.fetch('build_headroom_bytes'))
+        nonnegative_bytes(budget.fetch('construction_overlap_bytes'))
+        overlap = budget['construction_overlap_assessment']
+        unless overlap.is_a?(String) && !overlap.strip.empty?
+          raise Error, 'construction staging/import overlap requires an explicit assessment'
+        end
+      end
       [value, Digest::SHA256.hexdigest(bytes)]
     rescue ArgumentError
       raise Error, 'invalid capacity observation time'
@@ -412,13 +425,33 @@ module KbVerify
       end.uniq
     end
 
-    def remaining_growth
-      images = image_paths.map do |path|
-        raise Error, 'service image must remain an immutable store path' unless path.start_with?('/nix/store/') && path == File.expand_path(path)
-        allocation(path)
-      end.uniq { |entry| [entry.fetch('device'), entry.fetch('inode')] }
-      raise Error, 'single runtime campaign has more than one service image' if images.size > 1
-      image_growth = [8 * GIB - images.sum { |entry| entry.fetch('allocated_bytes') }, 0].max
+    def service_image_allocation(path)
+      unless path.start_with?('/nix/store/') && path == File.expand_path(path) &&
+          File.realpath(path) == path && File.file?(path)
+        raise Error, 'service image must remain a regular canonical store file'
+      end
+      entry = allocation(path)
+      check(entry.fetch('apparent_bytes') == 8 * GIB, 'one fixed 8-GiB immutable image')
+      entry
+    end
+
+    def image_identity(entry)
+      entry.slice('path', 'device', 'inode').merge('size' => entry.fetch('apparent_bytes'))
+    end
+
+    def remaining_growth(operation = 'start')
+      paths = image_paths.uniq
+      raise Error, 'single runtime campaign has more than one service image' if paths.size > 1
+
+      images = paths.map { |path| service_image_allocation(path) }
+      if operation == 'start'
+        image_growth = [8 * GIB - images.sum { |entry| entry.fetch('allocated_bytes') }, 0].max
+      else
+        recorded = read('continuity.json').fetch('identities').fetch('images')
+        check(images.size == 1 && images.map { |entry| image_identity(entry) } == recorded,
+              'retained immutable service image matches campaign continuity')
+        image_growth = 0
+      end
       disks = %w[services-root.img node1-tank.img].filter_map do |name|
         path = file("state/clusters/same-slug/disks/#{name}")
         File.exist?(path) ? allocation(path) : nil
@@ -449,7 +482,7 @@ module KbVerify
       unless budgets.map { |entry| entry.fetch('device') }.uniq.size == budgets.size && budgets.map { |entry| entry.fetch('device') }.sort == devices.sort
         raise Error, 'capacity assessment must budget each shared filesystem once'
       end
-      growth = remaining_growth
+      growth = remaining_growth(operation)
       check(growth.fetch('realized_images').all? { |entry| entry['device'] == snapshots.fetch('store').fetch('device') }, 'service image remains on the bound store filesystem')
       check(growth.fetch('retained_disks').all? { |entry| entry['device'] == snapshots.fetch('state_images').fetch('device') }, 'retained disks remain on the bound campaign filesystem')
       charges = Hash.new(0)
@@ -473,13 +506,10 @@ module KbVerify
       fresh = budgets.map do |budget|
         device = budget.fetch('device')
         reserve = nonnegative_bytes(budget.fetch('reserve_bytes'))
-        retained = nonnegative_bytes(budget.fetch('retained_growth_bytes'))
-        headroom = positive_bytes(budget.fetch('build_headroom_bytes'))
-        overlap = nonnegative_bytes(budget.fetch('construction_overlap_bytes'))
-        unless budget['construction_overlap_assessment'].is_a?(String) && !budget['construction_overlap_assessment'].strip.empty?
-          raise Error, 'construction staging/import overlap requires an explicit assessment'
-        end
-        overlap = 0 unless operation == 'start'
+        retained = budget.fetch('retained_growth_bytes')
+        assessed_headroom = budget.fetch('build_headroom_bytes')
+        headroom = operation == 'start' ? assessed_headroom : 0
+        overlap = operation == 'start' ? budget.fetch('construction_overlap_bytes') : 0
         raise Error, 'campaign base reserve must retain 16 GiB' if device == snapshots.fetch('state_images').fetch('device') && reserve < 16 * GIB
         nonnegative_bytes(budget.fetch('observed_available_bytes'))
         available = snapshots.values.select { |entry| entry['device'] == device }.map { |entry| entry.fetch('available_bytes') }.min
@@ -488,7 +518,7 @@ module KbVerify
         { 'device' => device, 'available_bytes' => available, 'remaining_growth_bytes' => remaining,
           'reserve_bytes' => reserve, 'retained_growth_bytes' => retained, 'construction_overlap_bytes' => overlap,
           'available_build_headroom_bytes' => available - remaining - reserve - retained - overlap,
-          'assessed_build_headroom_bytes' => headroom }
+          'assessed_build_headroom_bytes' => assessed_headroom, 'applied_build_headroom_bytes' => headroom }
       end
       write("receipts/capacity-#{SecureRandom.hex(12)}.json", { 'schema' => 1, 'kind' => KIND, 'operation' => operation,
         'receipt_sha256' => digest, 'assessment' => value, 'measured_at' => Time.now.utc.iso8601,
@@ -522,12 +552,9 @@ module KbVerify
       end
       accounts = Digest::SHA256.hexdigest(@state.file(File.join(directory, 'accounts.json')))
       artifacts = Dir.glob(File.join(directory, 'artifact-*.json')).to_h { |path| [File.basename(path), Digest::SHA256.hexdigest(@state.file(path))] }
-      images = image_paths.uniq.map do |path|
-        stat = File.stat(path)
-        check(stat.file? && stat.size == 8 * GIB, 'one fixed 8-GiB immutable image')
-        { 'path' => path, 'device' => stat.dev, 'inode' => stat.ino, 'size' => stat.size }
-      end.uniq { |entry| [entry['device'], entry['inode']] }
-      check(images.size == 1 && artifacts.size == 1, 'one image and one accepted artifact')
+      paths = image_paths.uniq
+      check(paths.size == 1 && artifacts.size == 1, 'one image and one accepted artifact')
+      images = paths.map { |path| image_identity(service_image_allocation(path)) }
       { 'credentials' => credentials, 'disks' => disks, 'accounts_sha256' => accounts, 'artifacts' => artifacts, 'images' => images }
     end
 
@@ -612,7 +639,8 @@ module KbVerify
       script
     end
 
-    def resources(value, capture: false)
+    def resources(value, operation: 'start')
+      capture = operation == 'capture'
       observations = {}
       %w[services node1].each do |machine|
         output, = engine('ssh', machine, '--', 'sh', '-s', input: resource_script(machine))
@@ -637,7 +665,7 @@ module KbVerify
       end
       write("receipts/resources-#{value.fetch('run_id')}-#{SecureRandom.hex(6)}.json", { 'schema' => 1, 'kind' => KIND,
         'run_id' => value.fetch('run_id'), 'artifact_id' => value.fetch('artifact_id'), 'source' => source,
-        'capture_admitted' => capture, 'observations' => observations, 'output_allocations' => remaining_growth }, immutable: true)
+        'capture_admitted' => capture, 'observations' => observations, 'output_allocations' => remaining_growth(operation) }, immutable: true)
     end
 
     def runtime_smoke
@@ -677,7 +705,7 @@ module KbVerify
       engine('resume', '--timeout', '900')
       resumed = descriptor
       continuity(first, resumed, identity, sentinel)
-      resources(resumed)
+      resources(resumed, operation: 'resume')
       write('accepted-runtime.json', resumed, immutable: true)
       assertions << 'one final-source start/stop/resume; no historical upgrade or two-cluster claim'
     end
@@ -689,7 +717,7 @@ module KbVerify
       check(identities == baseline.fetch('identities') && sentinels == baseline.fetch('sentinels'), 'capture retains smoke continuity')
       checkpoint('capture-resource-admission')
       capacity('capture')
-      resources(current, capture: true)
+      resources(current, operation: 'capture')
       before = source_hashes
       output = file('output')
       capture = File.join(selection.fetch('capture'), 'bin/vpsfree-kb-capture')
