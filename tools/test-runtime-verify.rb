@@ -991,7 +991,8 @@ class RuntimeVerifyTest < Minitest::Test
           };
           inherit (pkgs) lib;
           plan = f.runtimePlan;
-          imageContext = builtins.getContext plan.machines.services.diskImage;
+          servicesMachine = plan.machines.services;
+          imageContext = builtins.getContext (servicesMachine.rootDisk.image or servicesMachine.diskImage);
           test = (import (f.outPath + "/cluster/nix/test.nix") {
             inherit lib vpsadmin vpsadminos vpsfStatus;
             slug = "services-profile";
@@ -1069,7 +1070,10 @@ class RuntimeVerifyTest < Minitest::Test
         assert_equal(files.values.map { |path| File.basename(path) }.sort, records.keys.sort)
         files.each do |kind, path|
           record = records.fetch(File.basename(path))
-          workload["#{kind}Config"] = record.fetch('env').fetch('text')
+          attributes = record.fetch('structuredAttrs') { record.fetch('env') }
+          text = attributes['text']
+          assert_kind_of(String, text, "missing generated #{kind} configuration at #{path}")
+          workload["#{kind}Config"] = text
         end
         projected
       end
@@ -1117,7 +1121,10 @@ class RuntimeVerifyTest < Minitest::Test
             assert_equal(expected, profile.fetch('fpm').fetch(key), key)
             rendered = profile.fetch('fpmConfig').lines.filter_map do |line|
               match = line.match(/\A\s*#{Regexp.escape(key)}\s*=\s*(.*?)\s*\z/)
-              match[1] if match
+              next unless match
+
+              # NixOS 26.11 quotes strings in FPM configs. Normalize only the exact expected spelling.
+              match[1] == JSON.generate(expected) ? expected.to_s : match[1]
             end
             assert_equal([expected.to_s], rendered, "generated nested WebUI #{key}")
           end
@@ -1150,13 +1157,15 @@ class RuntimeVerifyTest < Minitest::Test
         end
         assert_includes(workload.fetch('webuiUnits'), 'phpfpm-vpsadmin-webui.service')
         assert_includes(workload.fetch('webuiUnits'), 'vpsadmin-webui-prune-sessions.timer')
-        assert_equal(1, value['imageDerivations'].size)
-        output, error, status = Open3.capture3('nix', 'derivation', 'show', value['imageDerivations'].first)
+        image_derivations = value.fetch('imageDerivations')
+        assert_equal(1, image_derivations.size)
+        image_derivation = image_derivations.first
+        output, error, status = Open3.capture3('nix', 'derivation', 'show', image_derivation)
         assert(status.success?, "native image derivation inspection refused: #{error}")
         native = JSON.parse(output)
         assert_equal(4, native.fetch('version'))
         derivations = native.fetch('derivations')
-        derivation_key = File.basename(value['imageDerivations'].first)
+        derivation_key = File.basename(image_derivation)
         assert_equal([derivation_key], derivations.keys)
         record = derivations.fetch(derivation_key)
         context = "selected image #{derivation_key}: keys=#{record.keys.sort.inspect}"

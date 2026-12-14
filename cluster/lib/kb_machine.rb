@@ -160,25 +160,33 @@ module KbRuntime
     protected
 
     def prepare_disks
-      disks = config.disks.to_h do |disk|
-        unless disk.type == 'file' && disk.create && /\A[a-zA-Z0-9_.-]+\z/.match?(disk.device)
+      root = config.root_disk if config.respond_to?(:root_disk)
+      if root && !(root.device == '{machine}-root.img' && root.managed? && root.preserve && root.image)
+        raise Error, 'portable NixOS root must be a managed, preserved root file with an initial image'
+      end
+      disks = {}
+      config.disks.each do |disk|
+        unless disk.managed? && disk.preserve && disk.image.nil? &&
+               /\A[a-zA-Z0-9_.-]+\z/.match?(disk.device) && !%w[. .. root].include?(disk.device)
           raise Error, 'portable artifacts require owned relative file disks'
         end
-        [disk.device, { 'path' => disk_path(disk.device) }]
+        if disks.key?(disk.device) || (root && disk_path(disk.device) == root_disk_path)
+          raise Error, 'duplicate or colliding declared disk device'
+        end
+        disks[disk.device] = { 'path' => disk_path(disk.device) }
       end
-      if config.respond_to?(:disk_image)
-        disks['root'] = { 'path' => root_disk_path, 'initial_image' => config.disk_image }
-      end
+      disks['root'] = { 'path' => root_disk_path, 'initial_image' => root.image } if root
+
       @kb_preparation.prepare(name, disks) do
-        # Skip upstream NixosMachine's unconditional root replacement.
-        OsVm::Machine.instance_method(:prepare_disks).bind_call(self)
-        if disks.key?('root')
+        # Create our private root first so OSVM preserves it while preparing data disks.
+        if root
           File.open(root_disk_path, File::WRONLY | File::CREAT | File::EXCL | File::NOFOLLOW, 0o600) do |destination|
-            IO.copy_stream(config.disk_image, destination)
+            IO.copy_stream(root.image, destination)
             destination.flush
             destination.fsync
           end
         end
+        super
         disks.each_value { |disk| File.chmod(0o600, disk.fetch('path')) }
       end
     end

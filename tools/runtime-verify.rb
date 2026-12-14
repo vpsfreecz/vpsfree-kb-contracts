@@ -407,7 +407,8 @@ module KbVerify
         @state.private_directory(File.dirname(path))
         resolved = File.realpath(path)
         raise Error, 'built configuration must remain an immutable store file' unless resolved.start_with?('/nix/store/') && File.file?(resolved)
-        JSON.parse(File.read(resolved)).fetch('machines').fetch('services')['diskImage']
+        services = JSON.parse(File.read(resolved)).fetch('machines').fetch('services')
+        KbRuntime::Software.root_image(services)
       end.uniq
     end
 

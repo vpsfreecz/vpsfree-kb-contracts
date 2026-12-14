@@ -108,21 +108,51 @@ module KbRuntime
       end
     end
 
+    def self.root_image(machine)
+      legacy = machine.key?('diskImage')
+      descriptor = machine.key?('rootDisk')
+      return if machine.fetch('spin') == 'vpsadminos' && !legacy && !descriptor
+
+      unless machine.fetch('spin') == 'nixos' && legacy != descriptor
+        raise Error, 'portable NixOS machines require exactly one root image descriptor'
+      end
+
+      image = if legacy
+                machine.fetch('diskImage')
+              else
+                root = machine.fetch('rootDisk')
+                expected = { 'device' => '{machine}-root.img', 'type' => 'file', 'create' => true, 'preserve' => true }
+                unless root.is_a?(Hash) && root.reject { |key, _| key == 'image' } == expected
+                  raise Error, 'portable NixOS root must be a managed, preserved root file'
+                end
+                root['image']
+              end
+      raise Error, 'portable NixOS root requires an initial image' unless image.is_a?(String) && !image.empty?
+
+      image
+    end
+
     def self.layout(config)
-      config.fetch('machines').transform_values do |machine|
+      machines = config.fetch('machines')
+      images = machines.transform_values { |machine| root_image(machine) }
+      roots = images.filter_map { |name, image| "#{name}-root.img" if image }
+      machines.to_h do |name, machine|
         raise Error, 'portable artifacts require direct boot' unless machine.fetch('bootMode', 'direct') == 'direct'
         raise Error, 'unsupported machine spin' unless %w[nixos vpsadminos].include?(machine.fetch('spin'))
         disks = machine.fetch('disks', []).map do |disk|
           unless disk.fetch('type', 'file') == 'file' && disk.fetch('create', true) == true &&
+                 disk.fetch('preserve', true) == true && disk['image'].nil? &&
                  /\A[a-zA-Z0-9_.-]+\z/.match?(disk.fetch('device')) && !%w[. .. root].include?(disk['device']) &&
                  (!disk.key?('path') || /\A[a-zA-Z0-9_.-]+\z/.match?(disk['path']))
             raise Error, 'portable artifacts require owned relative file disks'
           end
+          if roots.include?(disk['device']) || roots.include?(disk['path'])
+            raise Error, 'declared data disk collides with the NixOS root'
+          end
           disk.slice('device', 'type', 'size', 'sizeMiB', 'path').merge('create' => true)
         end
         raise Error, 'duplicate declared disk device' unless disks.map { |disk| disk['device'] }.uniq.size == disks.size
-        { 'spin' => machine.fetch('spin'), 'boot_mode' => 'direct',
-          'root_image' => !machine['diskImage'].nil?, 'disks' => disks }
+        [name, { 'spin' => machine.fetch('spin'), 'boot_mode' => 'direct', 'root_image' => !images.fetch(name).nil?, 'disks' => disks }]
       end
     end
 
@@ -143,7 +173,11 @@ module KbRuntime
                    'runner' => File.join(runner, 'bin/vpsadmin-kb-capture-cluster-runner'),
                    'runner_identity' => JSON.parse(self.class.command('nix', 'eval', '--json', "path:#{source}#runtimeRunner", env:)),
                    'machine_toplevels' => config.fetch('machines').transform_values { |machine| machine.fetch('toplevel') },
-                   'machine_boot' => config.fetch('machines').transform_values { |machine| machine.slice('kernel', 'initrd', 'toplevel', 'squashfs', 'diskImage') },
+                   'machine_boot' => config.fetch('machines').transform_values do |machine|
+                     boot = machine.slice('kernel', 'initrd', 'toplevel', 'squashfs')
+                     image = self.class.root_image(machine)
+                     image ? boot.merge('diskImage' => image) : boot
+                   end,
                    'result_roots' => [result, runner_root])
     end
 

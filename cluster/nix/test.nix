@@ -1636,7 +1636,7 @@ let
           "${devSeed}"
         ];
 
-        varnish.api = {
+        vinyl-cache.api = {
           test.domain = lib.mkForce domains.api;
           kb_test = {
             domain = "api.vpsadmin.test";
@@ -1656,7 +1656,7 @@ let
             test.domain = lib.mkForce domains.api;
             maintenance = {
               domain = tmpDomains.api;
-              backend.address = "unix:/run/varnish/vpsadmin-varnish.sock";
+              backend.address = "unix:${config.vpsadmin.vinyl-cache.bind.address}";
             };
           };
 
@@ -1786,13 +1786,14 @@ let
                   "https://${domains.auth}"
                   "https://${tmpDomains.auth}"
                 ];
-                extraConfig = ''
-                  ini_set('session.save_path', '/run/vpsadmin-webui-sessions');
-                  ini_set('session.gc_probability', '1');
-                  ini_set('session.gc_divisor', '1');
-                  ini_set('session.gc_maxlifetime', '3600');
-                '';
               };
+            };
+
+            services.phpfpm.pools.vpsadmin-webui.phpOptions = {
+              "session.save_path" = "/run/vpsadmin-webui-sessions";
+              "session.gc_probability" = 1;
+              "session.gc_divisor" = 1;
+              "session.gc_maxlifetime" = 3600;
             };
 
             systemd.tmpfiles.rules = [

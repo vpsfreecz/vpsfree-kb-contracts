@@ -18,7 +18,11 @@ class PreparedMachineTest < Minitest::Test
       'networks' => [{ 'type' => 'socket', 'mcast' => { 'address' => '230.0.0.1', 'port' => 31001 } }] }
   end
 
-  def with_machine
+  def root_descriptor(image)
+    { 'device' => '{machine}-root.img', 'type' => 'file', 'create' => true, 'preserve' => true, 'image' => image }
+  end
+
+  def with_machine(structured: false)
     Dir.mktmpdir('kb-machine-') do |directory|
       state = KbRuntime::State.new(File.join(directory, 'state'), 'driver-test')
       identity = state.transaction(create: true) { state.initialize_identity }
@@ -29,6 +33,7 @@ class PreparedMachineTest < Minitest::Test
       image = File.join(directory, 'initial.img')
       File.write(image, 'initial root sentinel')
       config = configuration(image, 'old')
+      config['rootDisk'] = root_descriptor(config.delete('diskImage')) if structured
       artifact = { 'instance_id' => identity['instance_id'], 'artifact_id' => SecureRandom.uuid,
         'layout' => KbRuntime::Software.layout('machines' => { 'services' => config }) }
       machine = KbRuntime::NixosMachine.new('services', OsVm::MachineConfig.from_config(config), disks, sockets).bind_preparation(state, artifact)
@@ -52,7 +57,9 @@ class PreparedMachineTest < Minitest::Test
       candidate_image = File.join(File.dirname(config['diskImage']), 'candidate.img')
       File.write(candidate_image, 'replacement would lose the sentinel')
       replacement = config.merge('kernel' => '/candidate/new/kernel', 'initrd' => '/candidate/new/initrd',
-        'toplevel' => '/candidate/new/system', 'diskImage' => candidate_image)
+        'toplevel' => '/candidate/new/system', 'rootDisk' => root_descriptor(candidate_image))
+      replacement.delete('diskImage')
+      assert_equal(artifact['layout'], KbRuntime::Software.layout('machines' => { 'services' => replacement }))
       newer = artifact.merge('artifact_id' => SecureRandom.uuid)
       next_machine = KbRuntime::NixosMachine.new('services', OsVm::MachineConfig.from_config(replacement), disks, sockets).bind_preparation(state, newer)
       begin
@@ -72,12 +79,55 @@ class PreparedMachineTest < Minitest::Test
   end
 
   def test_missing_retained_root_is_not_recreated
-    with_machine do |_state, _artifact, machine, _config, disks, _sockets|
+    with_machine(structured: true) do |state, _artifact, machine, config, disks, _sockets|
       machine.send(:prepare_disks)
       root = File.join(disks, 'services-root.img')
+      assert_equal('initial root sentinel', File.read(root))
+      assert_equal(0o600, File.stat(root).mode & 0o777)
+      assert_equal(config['rootDisk']['image'], state.read(state.path('disks-services.json'))['initial_images']['root'])
       File.unlink(root)
       assert_raises(Errno::ENOENT) { machine.send(:prepare_disks) }
       refute(File.exist?(root))
+    end
+  end
+
+  def test_invalid_root_and_data_layouts_are_rejected_before_preparation
+    with_machine(structured: true) do |state, artifact, _machine, config, disks, sockets|
+      root = config.fetch('rootDisk')
+      invalid = [
+        config.merge('diskImage' => root.fetch('image')),
+        config.reject { |key, _| key == 'rootDisk' },
+        config.merge('disks' => [{ 'device' => 'services-root.img', 'type' => 'file', 'size' => '1M' }]),
+        config.merge('disks' => [{ 'device' => 'data.img', 'type' => 'file', 'size' => '1M', 'preserve' => false }])
+      ]
+      { 'device' => '../root.img', 'type' => 'blockdev', 'create' => false, 'preserve' => false, 'image' => '' }.each do |key, value|
+        invalid << config.merge('rootDisk' => root.merge(key => value))
+      end
+      invalid.each do |machine_config|
+        assert_raises(KbRuntime::Error) { KbRuntime::Software.layout('machines' => { 'services' => machine_config }) }
+      end
+      node = { 'spin' => 'vpsadminos', 'disks' => [{ 'device' => 'services-root.img', 'type' => 'file', 'size' => '1M' }] }
+      assert_raises(KbRuntime::Error) { KbRuntime::Software.layout('machines' => { 'services' => config, 'node1' => node }) }
+
+      invalid_machine = KbRuntime::NixosMachine.new('services', OsVm::MachineConfig.from_config(invalid[2]), disks, sockets)
+      invalid_machine.bind_preparation(state, artifact)
+      assert_raises(KbRuntime::Error) { invalid_machine.send(:prepare_disks) }
+      refute(File.exist?(File.join(disks, 'services-root.img')))
+      refute(File.exist?(state.path('disks-services.json')))
+    ensure
+      invalid_machine&.finalize
+    end
+  end
+
+  def test_interrupted_structured_root_creation_is_not_retried
+    with_machine(structured: true) do |state, _artifact, machine, config, disks, _sockets|
+      File.unlink(config.fetch('rootDisk').fetch('image'))
+      assert_raises(Errno::ENOENT) { machine.send(:prepare_disks) }
+      refute(state.read(state.path('disks-services.json')).fetch('complete'))
+      root = File.join(disks, 'services-root.img')
+      assert_equal(0, File.size(root))
+      assert_raises(KbRuntime::Error) { machine.send(:prepare_disks) }
+      assert_equal(0, File.size(root))
     end
   end
 
@@ -1916,19 +1966,20 @@ class RunnerSessionTest
           super('services', OsVm::MachineConfig.from_config(config), directory, sockets, hash_base:)
         end
         def start(wait_for_boot:)
-          shared_dir.setup
-          start_virtiofs
           # Only the VM transport is synthetic. Keep the actual OSVM QEMU
           # reaper, virtiofs stop/wait and K cleanup methods in this fixture.
           Thread.handle_interrupt(Exception => :never) do
+            shared_dir.setup
+            start_virtiofs
             reader, @fixture_writer = IO.pipe
-            pid = Process.spawn(RbConfig.ruby, '-e', 'STDIN.read', in: reader, out: File::NULL, err: File::NULL, close_others: true)
+            @qemu_pid = Process.spawn(RbConfig.ruby, '-e', 'STDIN.read', in: reader, out: File::NULL, err: File::NULL, close_others: true)
             reader.close
-            qemu_mutex.synchronize do
-              @qemu_pid = pid
-              @running = true
-              @qemu_reaper = run_qemu_reaper(pid)
-            end
+            @qemu_reaper = run_qemu_reaper(@qemu_pid)
+            @running = true
+            @qemu_reaper.start
+          rescue StandardError
+            rollback_start(qemu_pid: @qemu_pid, qemu_reaper: @qemu_reaper, qemu_write: @fixture_writer)
+            raise
           ensure
             reader&.close unless reader&.closed?
           end

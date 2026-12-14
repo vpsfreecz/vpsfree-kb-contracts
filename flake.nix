@@ -2,8 +2,8 @@
   description = "Reproducible contracts for selected vpsFree.cz KB pages";
 
   inputs = {
-    vpsadmin.url = "github:vpsfreecz/vpsadmin/8df386afd5c32d8c03589fa4bd60f77509780a90";
-    vpsadmin.inputs.vpsadminos.url = "github:vpsfreecz/vpsadminos/6bdf458fd9105379860234ff33d352e55844f08f";
+    vpsadmin.url = "github:vpsfreecz/vpsadmin/1fe3b39d769ab563a59ec6506fea367b2ab37faa";
+    vpsadmin.inputs.vpsadminos.url = "github:vpsfreecz/vpsadminos/ecec859f124a3ceb6df0eced42f7d9993f5a54d5";
     vpsadminos.follows = "vpsadmin/vpsadminos";
     vpsfStatus = {
       url = "github:vpsfreecz/vpsf-status/master";
