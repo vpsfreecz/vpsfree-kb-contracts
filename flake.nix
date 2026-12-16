@@ -3,7 +3,7 @@
 
   inputs = {
     vpsadmin.url = "github:vpsfreecz/vpsadmin/1fe3b39d769ab563a59ec6506fea367b2ab37faa";
-    vpsadmin.inputs.vpsadminos.url = "github:vpsfreecz/vpsadminos/ecec859f124a3ceb6df0eced42f7d9993f5a54d5";
+    vpsadmin.inputs.vpsadminos.url = "github:vpsfreecz/vpsadminos/5f9f762ba7d8a9f2b1de779335c03183481b6320";
     vpsadminos.follows = "vpsadmin/vpsadminos";
     vpsfStatus = {
       url = "github:vpsfreecz/vpsf-status/master";

@@ -3,7 +3,7 @@ schema: 2
 repository: vpsfreecz/vpsfree-kb-contracts
 revisions:
   vpsadmin: 1fe3b39d769ab563a59ec6506fea367b2ab37faa
-  vpsadminos: ecec859f124a3ceb6df0eced42f7d9993f5a54d5
+  vpsadminos: 5f9f762ba7d8a9f2b1de779335c03183481b6320
 pages:
   firewall:
     test:
